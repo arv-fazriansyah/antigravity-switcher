@@ -1,6 +1,6 @@
 [package]
 name = "antigravity-switcher"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Fast Windows account switcher for Google Antigravity Desktop and CLI"
 
@@ -9,17 +9,11 @@ name = "antigravity_switcher"
 path = "src/lib.rs"
 
 [[bin]]
-name = "agy-switch"
-path = "src/bin/agy-switch.rs"
-
-[[bin]]
 name = "agy-switch-gui"
 path = "src/bin/agy-switch-gui.rs"
 
 [dependencies]
-anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4", features = ["derive"] }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png"] }

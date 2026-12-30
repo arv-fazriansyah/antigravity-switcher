@@ -12,6 +12,8 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, Predefin
 use tray_icon::{Icon, TrayIconBuilder};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/users.png");
+const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const TRAY_TOOLTIP: &str = concat!("Antigravity Switcher v", env!("CARGO_PKG_VERSION"));
 
 use antigravity_switcher::{AppSettings, ProfileMeta, StatusInfo, SystemAccountManager};
 
@@ -200,8 +202,10 @@ struct SwitcherApp {
     modal: ModalState,
     toast: Option<Toast>,
     tray_ctrl_tx: Sender<TrayControl>,
+    tray_evt_tx: Sender<TrayAction>,
     tray_rx: Receiver<TrayAction>,
     should_quit: Arc<AtomicBool>,
+    is_busy: Arc<AtomicBool>,
     last_auto_refresh: Instant,
     #[cfg(windows)]
     _single_instance: SingleInstanceGuard,
@@ -218,6 +222,7 @@ impl SwitcherApp {
             .expect("Gagal menginisialisasi Antigravity Account Switcher");
         let settings = manager.load_settings().unwrap_or_default();
         let should_quit = Arc::new(AtomicBool::new(false));
+        let is_busy = Arc::new(AtomicBool::new(false));
 
         let (tray_evt_tx, tray_evt_rx) = mpsc::channel::<TrayAction>();
         let (tray_ctrl_tx, tray_ctrl_rx) = mpsc::channel::<TrayControl>();
@@ -227,9 +232,10 @@ impl SwitcherApp {
             tray_ctrl_rx,
             cc.egui_ctx.clone(),
             Arc::clone(&should_quit),
+            Arc::clone(&is_busy),
         );
         #[cfg(windows)]
-        start_wake_listener(single_instance.wake_event, tray_evt_tx, cc.egui_ctx.clone());
+        start_wake_listener(single_instance.wake_event, tray_evt_tx.clone(), cc.egui_ctx.clone());
 
         let mut app = Self {
             manager,
@@ -240,8 +246,10 @@ impl SwitcherApp {
             modal: ModalState::None,
             toast: None,
             tray_ctrl_tx,
+            tray_evt_tx,
             tray_rx: tray_evt_rx,
             should_quit,
+            is_busy,
             last_auto_refresh: Instant::now(),
             #[cfg(windows)]
             _single_instance: single_instance,
@@ -305,29 +313,85 @@ impl SwitcherApp {
         });
     }
 
-    fn perform_switch(&mut self, profile_id_or_name: &str) {
-        match self.manager.switch_to(profile_id_or_name, None) {
-            Ok(outcome) => {
-                let note = if outcome.relaunched_desktop {
-                    " · Desktop dibuka ulang"
-                } else {
-                    ""
-                };
-                self.set_info(format!("Aktif: {}{}", outcome.switched_to.name, note));
-                self.refresh_state();
-            }
-            Err(e) => self.set_error(e.to_string()),
+    fn perform_switch(&mut self, profile_id_or_name: &str, ctx: &egui::Context) {
+        if self
+            .is_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            self.set_info("Sedang memproses perpindahan akun...");
+            return;
         }
+
+        self.set_info("Berpindah akun...");
+        let target = profile_id_or_name.to_string();
+        let evt_tx = self.tray_evt_tx.clone();
+        let ctrl_tx = self.tray_ctrl_tx.clone();
+        let busy = Arc::clone(&self.is_busy);
+        let ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let notice = match SystemAccountManager::from_system_env()
+                .and_then(|m| m.switch_to(&target, None))
+            {
+                Ok(outcome) => {
+                    let note = if outcome.relaunched_desktop {
+                        " · Desktop dibuka ulang"
+                    } else {
+                        ""
+                    };
+                    TrayAction::ExternalNotice {
+                        text: format!("Aktif: {}{}", outcome.switched_to.name, note),
+                        is_error: false,
+                    }
+                }
+                Err(e) => TrayAction::ExternalNotice {
+                    text: e.to_string(),
+                    is_error: true,
+                },
+            };
+            busy.store(false, Ordering::SeqCst);
+            let _ = ctrl_tx.send(TrayControl::RebuildMenu);
+            let _ = evt_tx.send(notice);
+            ctx.request_repaint();
+        });
     }
 
-    fn perform_new_login(&mut self) {
-        match self.manager.new_login(None) {
-            Ok(_) => {
-                self.set_info("Sesi dibersihkan. Login di Antigravity lalu klik 'Simpan Akun'.");
-                self.refresh_state();
-            }
-            Err(e) => self.set_error(e.to_string()),
+    fn perform_new_login(&mut self, ctx: &egui::Context) {
+        if self
+            .is_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            self.set_info("Sedang memproses perpindahan akun...");
+            return;
         }
+
+        self.set_info("Menyiapkan login akun baru...");
+        let evt_tx = self.tray_evt_tx.clone();
+        let ctrl_tx = self.tray_ctrl_tx.clone();
+        let busy = Arc::clone(&self.is_busy);
+        let ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let notice = match SystemAccountManager::from_system_env()
+                .and_then(|m| m.new_login(None))
+            {
+                Ok(_) => TrayAction::ExternalNotice {
+                    text: "Sesi dibersihkan. Login di Antigravity lalu klik 'Simpan Akun'."
+                        .to_string(),
+                    is_error: false,
+                },
+                Err(e) => TrayAction::ExternalNotice {
+                    text: e.to_string(),
+                    is_error: true,
+                },
+            };
+            busy.store(false, Ordering::SeqCst);
+            let _ = ctrl_tx.send(TrayControl::RebuildMenu);
+            let _ = evt_tx.send(notice);
+            ctx.request_repaint();
+        });
     }
 
     fn request_exit(&mut self, ctx: &egui::Context) {
@@ -413,12 +477,26 @@ impl eframe::App for SwitcherApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("Antigravity")
-                                .size(17.5)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Antigravity")
+                                    .size(17.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            egui::Frame::new()
+                                .fill(BG_SURFACE)
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(APP_VERSION)
+                                            .size(10.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+                        });
                         ui.label(
                             RichText::new("Account Switcher · Desktop & CLI")
                                 .size(11.5)
@@ -468,6 +546,8 @@ impl eframe::App for SwitcherApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    let busy_now = self.is_busy.load(Ordering::SeqCst);
+
                     let save_btn = egui::Button::new(
                         RichText::new("+ Simpan Akun")
                             .size(12.5)
@@ -478,7 +558,7 @@ impl eframe::App for SwitcherApp {
                     .corner_radius(CornerRadius::same(7))
                     .min_size(Vec2::new(0.0, 32.0));
 
-                    if ui.add(save_btn).clicked() {
+                    if ui.add_enabled(!busy_now, save_btn).clicked() {
                         self.modal = ModalState::SaveCurrent {
                             name: String::new(),
                             email: String::new(),
@@ -500,11 +580,11 @@ impl eframe::App for SwitcherApp {
                     .min_size(Vec2::new(0.0, 32.0));
 
                     if ui
-                        .add(new_login_btn)
+                        .add_enabled(!busy_now, new_login_btn)
                         .on_hover_text("Logout sesi aktif & buka Antigravity untuk login akun baru")
                         .clicked()
                     {
-                        self.perform_new_login();
+                        self.perform_new_login(ctx);
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -556,6 +636,12 @@ impl eframe::App for SwitcherApp {
                                     ui.close_menu();
                                     self.request_exit(ctx);
                                 }
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(format!("Antigravity Switcher {APP_VERSION}"))
+                                        .size(10.5)
+                                        .color(TEXT_MUTED),
+                                );
                             },
                         );
                     });
@@ -637,7 +723,7 @@ impl eframe::App for SwitcherApp {
                 if self.profiles.is_empty() {
                     self.render_empty_state(ui);
                 } else {
-                    self.render_profile_list(ui);
+                    self.render_profile_list(ui, ctx);
                 }
             });
 
@@ -736,10 +822,11 @@ impl SwitcherApp {
             });
     }
 
-    fn render_profile_list(&mut self, ui: &mut egui::Ui) {
+    fn render_profile_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut action_switch: Option<String> = None;
         let mut action_edit: Option<ProfileMeta> = None;
         let mut action_delete: Option<(String, String)> = None;
+        let busy_now = self.is_busy.load(Ordering::SeqCst);
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -880,7 +967,7 @@ impl SwitcherApp {
                                             });
                                     } else {
                                         let switch_btn = egui::Button::new(
-                                            RichText::new("Switch")
+                                            RichText::new(if busy_now { "..." } else { "Switch" })
                                                 .size(12.0)
                                                 .strong()
                                                 .color(TEXT_PRIMARY),
@@ -890,7 +977,7 @@ impl SwitcherApp {
                                         .corner_radius(CornerRadius::same(6))
                                         .min_size(Vec2::new(64.0, 28.0));
 
-                                        if ui.add(switch_btn).clicked() {
+                                        if ui.add_enabled(!busy_now, switch_btn).clicked() {
                                             action_switch = Some(profile.id.clone());
                                         }
                                     }
@@ -903,7 +990,7 @@ impl SwitcherApp {
             });
 
         if let Some(id) = action_switch {
-            self.perform_switch(&id);
+            self.perform_switch(&id, ctx);
         } else if let Some(p) = action_edit {
             self.modal = ModalState::EditProfile {
                 original_id: p.id,
@@ -1260,20 +1347,21 @@ fn pump_win32_messages() {
 }
 
 /// Runs the System Tray icon on its own dedicated Win32 message-pump thread.
-/// This guarantees tray clicks, menu checkmark rebuilds, and "Keluar" work instantly
+/// This guarantees tray clicks, menu checkmark rebuilds, CLI-sync, and "Keluar" work instantly
 /// even while the main `eframe` window is hidden (`Visible(false)`).
 fn start_tray_thread(
     evt_tx: Sender<TrayAction>,
     ctrl_rx: Receiver<TrayControl>,
     ctx: egui::Context,
     should_quit: Arc<AtomicBool>,
+    is_busy: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
         let icon = build_tray_icon();
         let initial_menu = build_tray_menu_from_disk();
         let Ok(tray) = TrayIconBuilder::new()
             .with_menu(Box::new(initial_menu))
-            .with_tooltip("Antigravity Switcher")
+            .with_tooltip(TRAY_TOOLTIP)
             .with_icon(icon)
             .build()
         else {
@@ -1281,16 +1369,41 @@ fn start_tray_thread(
         };
 
         let menu_rx = MenuEvent::receiver();
+        let profiles_path = antigravity_switcher::storage::resolve_data_dir()
+            .ok()
+            .map(|d| d.join("profiles.json"));
+        let mut last_mtime = profiles_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        let mut last_disk_check = Instant::now();
 
         loop {
             #[cfg(windows)]
             pump_win32_messages();
+
+            // Sync tray menu automatically if CLI modified profiles.json while window is hidden
+            if last_disk_check.elapsed() >= Duration::from_millis(1500) {
+                last_disk_check = Instant::now();
+                let current_mtime = profiles_path
+                    .as_ref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .and_then(|m| m.modified().ok());
+                if current_mtime != last_mtime {
+                    last_mtime = current_mtime;
+                    tray.set_menu(Some(Box::new(build_tray_menu_from_disk())));
+                }
+            }
 
             // Handle GUI -> Tray control signals
             while let Ok(ctrl) = ctrl_rx.try_recv() {
                 match ctrl {
                     TrayControl::RebuildMenu => {
                         tray.set_menu(Some(Box::new(build_tray_menu_from_disk())));
+                        last_mtime = profiles_path
+                            .as_ref()
+                            .and_then(|p| std::fs::metadata(p).ok())
+                            .and_then(|m| m.modified().ok());
                     }
                     TrayControl::Shutdown => {
                         drop(tray);
@@ -1305,6 +1418,13 @@ fn start_tray_thread(
                 if id == TRAY_ID_SHOW {
                     wake_main_window(&evt_tx, &ctx);
                 } else if id == TRAY_ID_NEW_LOGIN {
+                    if is_busy
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_err()
+                    {
+                        tray.set_menu(Some(Box::new(build_tray_menu_from_disk())));
+                        continue;
+                    }
                     let notice = match SystemAccountManager::from_system_env()
                         .and_then(|m| m.new_login(None))
                     {
@@ -1318,8 +1438,12 @@ fn start_tray_thread(
                             is_error: true,
                         },
                     };
-                    // Immediately rebuild tray menu so checkmarks reflect real state
+                    is_busy.store(false, Ordering::SeqCst);
                     tray.set_menu(Some(Box::new(build_tray_menu_from_disk())));
+                    last_mtime = profiles_path
+                        .as_ref()
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .and_then(|m| m.modified().ok());
                     let _ = evt_tx.send(notice);
                     ctx.request_repaint();
                 } else if id == TRAY_ID_QUIT {
@@ -1332,6 +1456,13 @@ fn start_tray_thread(
                     thread::sleep(Duration::from_millis(120));
                     std::process::exit(0);
                 } else if let Some(profile_id) = id.strip_prefix(TRAY_PROFILE_PREFIX) {
+                    if is_busy
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_err()
+                    {
+                        tray.set_menu(Some(Box::new(build_tray_menu_from_disk())));
+                        continue;
+                    }
                     let profile_id = profile_id.to_string();
                     let notice = match SystemAccountManager::from_system_env()
                         .and_then(|m| m.switch_to(&profile_id, None))
@@ -1352,8 +1483,12 @@ fn start_tray_thread(
                             is_error: true,
                         },
                     };
-                    // Always rebuild menu right away so ONLY the truly active profile is checked
+                    is_busy.store(false, Ordering::SeqCst);
                     tray.set_menu(Some(Box::new(build_tray_menu_from_disk())));
+                    last_mtime = profiles_path
+                        .as_ref()
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .and_then(|m| m.modified().ok());
                     let _ = evt_tx.send(notice);
                     ctx.request_repaint();
                 }

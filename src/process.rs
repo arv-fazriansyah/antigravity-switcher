@@ -128,7 +128,7 @@ mod win_impl {
 
             // Step 1: Graceful WM_CLOSE
             send_wm_close(&initial_pids);
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_millis(3500);
             while Instant::now() < deadline {
                 if find_antigravity_pids().is_empty() {
                     // Brief pause so OS releases file handles cleanly
