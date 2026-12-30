@@ -110,6 +110,13 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
         }
 
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            // Grant foreground activation rights to the already-running instance cleanly
+            // via the official Win32 API (no synthetic keyboard input hacks).
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                AllowSetForegroundWindow, ASFW_ANY,
+            };
+            AllowSetForegroundWindow(ASFW_ANY);
+
             // Wake up the already-running instance and exit cleanly
             let ev = OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr());
             if !ev.is_null() {
@@ -133,15 +140,15 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
 fn show_main_window_win32() {
     use std::ptr::null;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        FindWindowW, SetForegroundWindow, ShowWindowAsync, SW_RESTORE, SW_SHOW,
     };
 
     let title = to_wide_null("Antigravity Switcher");
     unsafe {
         let hwnd = FindWindowW(null(), title.as_ptr());
         if !hwnd.is_null() {
-            ShowWindow(hwnd, SW_SHOW);
-            ShowWindow(hwnd, SW_RESTORE);
+            ShowWindowAsync(hwnd, SW_SHOW);
+            ShowWindowAsync(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
         }
     }
@@ -151,9 +158,12 @@ fn wake_main_window(evt_tx: &Sender<TrayAction>, ctx: &egui::Context) {
     let _ = evt_tx.send(TrayAction::ShowWindow);
     #[cfg(windows)]
     show_main_window_win32();
+    // IMPORTANT: Never call `egui::ViewportCommand::Focus` on Windows!
+    // `winit 0.30`'s `focus_window()` calls `force_window_active()` which injects
+    // `SendInput(VK_LMENU | KEYEVENTF_EXTENDEDKEY)`, corrupting Windows' Alt key state
+    // and causing Explorer double-clicks to open File Properties instead of opening files.
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     ctx.request_repaint();
 }
 
@@ -314,7 +324,6 @@ impl SwitcherApp {
                 TrayAction::ShowWindow => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     self.refresh_state();
                 }
                 TrayAction::ExternalNotice { text, is_error } => {
