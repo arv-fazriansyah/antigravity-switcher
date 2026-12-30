@@ -38,10 +38,11 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
 
     fs::write(&tmp_path, data)?;
 
-    // On Windows, fs::rename fails if target exists; remove or replace cleanly.
+    // On Windows, fs::rename fails if target exists; use unique backup name to avoid
+    // collisions when GUI, Tray, or CLI write concurrently.
     if path.exists() {
-        let backup_path = path.with_file_name(format!(".{}.bak", file_name));
-        let _ = fs::remove_file(&backup_path);
+        let backup_path =
+            path.with_file_name(format!(".{}.{}.bak", file_name, uuid::Uuid::new_v4()));
         fs::rename(path, &backup_path)?;
         if let Err(e) = fs::rename(&tmp_path, path) {
             let _ = fs::rename(&backup_path, path);

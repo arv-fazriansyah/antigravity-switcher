@@ -202,6 +202,7 @@ struct SwitcherApp {
     tray_ctrl_tx: Sender<TrayControl>,
     tray_rx: Receiver<TrayAction>,
     should_quit: Arc<AtomicBool>,
+    last_auto_refresh: Instant,
     #[cfg(windows)]
     _single_instance: SingleInstanceGuard,
 }
@@ -241,6 +242,7 @@ impl SwitcherApp {
             tray_ctrl_tx,
             tray_rx: tray_evt_rx,
             should_quit,
+            last_auto_refresh: Instant::now(),
             #[cfg(windows)]
             _single_instance: single_instance,
         };
@@ -251,6 +253,22 @@ impl SwitcherApp {
 
     fn rebuild_tray_menu(&self) {
         let _ = self.tray_ctrl_tx.send(TrayControl::RebuildMenu);
+    }
+
+    fn poll_live_status(&mut self) {
+        let prev_active = self.active_profile_id.clone();
+        let prev_count = self.profiles.len();
+        if let Ok((profiles, active_id)) = self.manager.list_profiles() {
+            self.profiles = profiles;
+            self.active_profile_id = active_id;
+        }
+        if let Ok(st) = self.manager.status() {
+            self.status = Some(st);
+        }
+        if self.active_profile_id != prev_active || self.profiles.len() != prev_count {
+            self.rebuild_tray_menu();
+        }
+        self.last_auto_refresh = Instant::now();
     }
 
     fn refresh_state(&mut self) {
@@ -324,6 +342,12 @@ impl SwitcherApp {
                 TrayAction::ShowWindow => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    let level = if self.settings.always_on_top {
+                        egui::WindowLevel::AlwaysOnTop
+                    } else {
+                        egui::WindowLevel::Normal
+                    };
+                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
                     self.refresh_state();
                 }
                 TrayAction::ExternalNotice { text, is_error } => {
@@ -357,6 +381,11 @@ impl eframe::App for SwitcherApp {
             if !t.is_error && t.created_at.elapsed() > Duration::from_millis(4500) {
                 self.toast = None;
             }
+        }
+
+        // Periodically refresh Desktop running & live session state while visible
+        if self.last_auto_refresh.elapsed() >= Duration::from_secs(2) {
+            self.poll_live_status();
         }
 
         // Minimize to tray on X button
@@ -398,24 +427,6 @@ impl eframe::App for SwitcherApp {
                     });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let refresh_btn = egui::Button::new(
-                            RichText::new("↻").size(14.0).color(TEXT_SECONDARY),
-                        )
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(28.0, 28.0));
-
-                        if ui
-                            .add(refresh_btn)
-                            .on_hover_text("Segarkan status")
-                            .clicked()
-                        {
-                            self.refresh_state();
-                        }
-
-                        ui.add_space(6.0);
-
                         let desktop_running =
                             self.status.as_ref().is_some_and(|s| s.desktop_running);
                         let (dot_col, label_txt) = if desktop_running {
@@ -920,7 +931,8 @@ impl SwitcherApp {
                     .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
             });
 
-        let mut close_modal = false;
+        let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
         let mut do_save: Option<(String, String, String, bool)> = None;
         let mut do_edit: Option<(String, String, String, String)> = None;
         let mut do_delete: Option<String> = None;
@@ -976,7 +988,7 @@ impl SwitcherApp {
                             .fill(TEXT_PRIMARY)
                             .corner_radius(CornerRadius::same(6))
                             .min_size(Vec2::new(76.0, 30.0));
-                            if ui.add(primary).clicked() {
+                            if ui.add(primary).clicked() || enter_pressed {
                                 do_save =
                                     Some((name.clone(), email.clone(), notes.clone(), *overwrite));
                             }
@@ -1031,7 +1043,7 @@ impl SwitcherApp {
                             .fill(TEXT_PRIMARY)
                             .corner_radius(CornerRadius::same(6))
                             .min_size(Vec2::new(76.0, 30.0));
-                            if ui.add(primary).clicked() {
+                            if ui.add(primary).clicked() || enter_pressed {
                                 do_edit = Some((
                                     original_id.clone(),
                                     name.clone(),
@@ -1314,10 +1326,10 @@ fn start_tray_thread(
                     should_quit.store(true, Ordering::SeqCst);
                     drop(tray);
                     let _ = evt_tx.send(TrayAction::Quit);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    // Exit cleanly without flashing the hidden window
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     ctx.request_repaint();
-                    thread::sleep(Duration::from_millis(400));
+                    thread::sleep(Duration::from_millis(120));
                     std::process::exit(0);
                 } else if let Some(profile_id) = id.strip_prefix(TRAY_PROFILE_PREFIX) {
                     let profile_id = profile_id.to_string();

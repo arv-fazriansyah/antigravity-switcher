@@ -194,11 +194,20 @@ where
         let target_name = store.profiles[target_idx].name.clone();
 
         // 1. Validate & decrypt target snapshot BEFORE touching live system state
-        let target_snapshot = self.read_snapshot(&target_id, &target_name)?;
+        let mut target_snapshot = self.read_snapshot(&target_id, &target_name)?;
 
         // 2. Preserve current live session (refresh matching profile or back up unsaved session)
         let (refreshed_previous_profile, backed_up_unsaved_session) =
             self.preserve_live_session(&mut store)?;
+
+        // If we just refreshed the target profile itself (e.g. "Buka Ulang" on active profile),
+        // reload the freshly captured snapshot so we never roll back a rotated OAuth token!
+        if refreshed_previous_profile
+            .as_deref()
+            .is_some_and(|prev| prev.eq_ignore_ascii_case(&target_name))
+        {
+            target_snapshot = self.read_snapshot(&target_id, &target_name)?;
+        }
 
         // 3. Close Antigravity Desktop so file locks & in-memory sessions are released
         let closed_desktop_processes = self.process.close_desktop()?;
@@ -463,10 +472,19 @@ fn resolve_active_profile<'a>(
         }
     }
 
-    // 3. Fallback to active_profile_id when Antigravity rotated tokens in-place for the active profile
+    // 3. Fallback to active_profile_id ONLY when we cannot prove a different account signed in
+    //    (i.e. legacy profile without scope_fingerprint, or scope files absent).
+    //    If both stored and live scope_fingerprints exist and DIFFER, the user manually
+    //    signed into a different Google account inside Antigravity -> treat as unsaved!
     if let Some(active_id) = store.active_profile_id.as_deref() {
         if let Some(p) = store.profiles.iter().find(|p| p.id == active_id) {
-            return Some(p);
+            let scope_mismatch = matches!(
+                (p.scope_fingerprint.as_deref(), live_scope_fp),
+                (Some(stored), Some(live)) if stored != live
+            );
+            if !scope_mismatch {
+                return Some(p);
+            }
         }
     }
 
@@ -738,6 +756,53 @@ mod tests {
         let status = mgr.status().unwrap();
         assert!(!status.live_session_unsaved);
         assert_eq!(status.active_profile.unwrap().name, "Personal");
+    }
+
+    #[test]
+    fn switching_to_already_active_profile_keeps_refreshed_token() {
+        let (_dir, mgr) = setup(Some(b"token-v1"));
+        mgr.save_current("Personal", None, None, false).unwrap();
+
+        // Simulate OAuth token refresh while Personal is active
+        mgr.credentials.set_token(b"token-v2-refreshed");
+
+        // Re-launching / switching to Personal must NOT roll back to token-v1
+        let outcome = mgr.switch_to("Personal", Some(false)).unwrap();
+        assert_eq!(outcome.switched_to.name, "Personal");
+        assert_eq!(
+            mgr.credentials.current_blob().as_deref(),
+            Some(b"token-v2-refreshed".as_slice())
+        );
+    }
+
+    #[test]
+    fn manual_account_change_with_different_scope_does_not_overwrite_saved_profile() {
+        let (_dir, mgr) = setup(Some(b"token-personal"));
+        mgr.save_current("Personal", None, None, false).unwrap();
+
+        // User manually signs out inside Antigravity and signs into a brand new Google account
+        // (both credential blob AND user-scope files change, while active_profile_id is still Personal)
+        mgr.credentials.set_token(b"token-brand-new-account");
+        mgr.session_files
+            .write_unified_session(Some(b"unified-brand-new"))
+            .unwrap();
+        mgr.session_files
+            .write_credential_user_scope(Some(b"scope-brand-new"))
+            .unwrap();
+
+        // Must be detected as unsaved (NOT misidentified as Personal!)
+        let status = mgr.status().unwrap();
+        assert!(status.live_session_unsaved);
+        assert!(status.active_profile.is_none());
+
+        // Switching back to Personal must back up the unsaved account and restore Personal's original token!
+        let outcome = mgr.switch_to("Personal", Some(false)).unwrap();
+        assert!(outcome.backed_up_unsaved_session);
+        assert!(outcome.refreshed_previous_profile.is_none());
+        assert_eq!(
+            mgr.credentials.current_blob().as_deref(),
+            Some(b"token-personal".as_slice())
+        );
     }
 
     #[test]
